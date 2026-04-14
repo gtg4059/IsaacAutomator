@@ -58,9 +58,6 @@
     state: latest
     update_cache: yes
 
-- name: NVIDIA GPU Driver / Enable persistent mode
-  shell: nvidia-smi -pm ENABLED
-
 - name: NVIDIA GPU Driver / Check if reboot is needed
   stat:
     path: /var/run/reboot-required
@@ -72,3 +69,75 @@
     connect_timeout: 3
     reboot_timeout: 600
   when: reboot_required_file.stat.exists == true
+
+# DKMS / nouveau blacklist often need a reboot before the NVIDIA module binds (e.g. g7e and other new SKUs).
+# Do not trust nvidia-smi rc/stdout heuristics alone: require a real "GPU N:" line from `nvidia-smi -L`.
+- name: NVIDIA GPU Driver / Probe GPU visibility after driver install
+  shell: nvidia-smi -L
+  register: nvidia_smi_list
+  failed_when: false
+  changed_when: false
+
+- name: NVIDIA GPU Driver / Decide if GPU is not enumerated yet
+  set_fact:
+    nvidia_gpu_not_visible: >-
+      {{
+        (((nvidia_smi_list.stdout | default('')) ~ (nvidia_smi_list.stderr | default('')))
+        | regex_findall('^GPU [0-9]+:', multiline=True) | length) < 1
+      }}
+
+- name: AWS / Reboot when GPU not visible yet
+  reboot:
+    post_reboot_delay: 5
+    connect_timeout: 3
+    reboot_timeout: 600
+  when: nvidia_gpu_not_visible | bool
+
+# Always re-probe after the optional reboot.
+- name: NVIDIA GPU Driver / Probe GPU visibility (final)
+  shell: nvidia-smi -L
+  register: nvidia_smi_final
+  failed_when: false
+  changed_when: false
+
+- name: NVIDIA GPU Driver / Decide if any GPU is enumerated
+  set_fact:
+    nvidia_gpu_enumerated: >-
+      {{
+        (((nvidia_smi_final.stdout | default('')) ~ (nvidia_smi_final.stderr | default('')))
+        | regex_findall('^GPU [0-9]+:', multiline=True) | length) > 0
+      }}
+
+- name: NVIDIA GPU Driver / Stop when no GPU is visible
+  fail:
+    msg: >-
+      No NVIDIA GPU is visible after driver install ({{ generic_driver_apt_package }}).
+      nvidia-smi -L did not contain a 'GPU N:' line. AWS g7e (Blackwell) and similar SKUs typically need
+      the open kernel module metapackage from the CUDA repo (e.g. nvidia-driver-580-open), not *-server.
+      Bump generic_driver_apt_package in config if a newer *-open branch is required.
+  when: not (nvidia_gpu_enumerated | bool)
+
+# Some SKUs need the persistence daemon; legacy `nvidia-smi -pm` can still return "No devices" even when -L lists GPUs.
+- name: NVIDIA GPU Driver / Start NVIDIA persistence daemon
+  systemd:
+    name: nvidia-persistenced
+    state: started
+    enabled: true
+  failed_when: false
+  when: nvidia_gpu_enumerated | bool
+
+- name: NVIDIA GPU Driver / Enable persistent mode
+  shell: nvidia-smi -pm ENABLED
+  register: nvidia_pm
+  failed_when: false
+  changed_when: nvidia_pm.rc == 0
+  when: nvidia_gpu_enumerated | bool
+
+- name: NVIDIA GPU Driver / Note when persistence mode command failed
+  debug:
+    msg: >-
+      nvidia-smi -pm ENABLED exited rc={{ nvidia_pm.rc }}; continuing without legacy persistence mode.
+      If GPUs are missing at runtime, use a newer {{ generic_driver_apt_package }} or AWS G7e driver guidance.
+  when:
+    - nvidia_gpu_enumerated | bool
+    - nvidia_pm.rc | int != 0

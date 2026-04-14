@@ -31,8 +31,8 @@ c["terraform_dir"] = "/app/src/terraform"
 c["app_image_name"] = "isaac_automator"
 
 
-# aws/alicloud driver
-c["generic_driver_apt_package"] = "nvidia-driver-580-server"
+# aws/alicloud driver (CUDA repo ubuntu2204: use *-open for Blackwell / e.g. AWS g7e; *-server often yields "No devices found.")
+c["generic_driver_apt_package"] = "nvidia-driver-580-open"
 
 # default ssh user
 c["default_ssh_user"] = "ubuntu"

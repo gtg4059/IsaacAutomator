@@ -5,4 +5,5 @@
 # 2. the VM is started after being stopped
 
 # replace with your own command if you want to cusatomize startup behavior
-~/IsaacSim/isaac-sim.sh
+# ~/IsaacSim/isaac-sim.sh
+
