@@ -30,6 +30,21 @@ variable "isaac_workstation_instance_type" {
   type = string
 }
 
+variable "aws_instance_market_mode" {
+  default = "on-demand"
+  type    = string
+}
+
+variable "aws_capacity_reservation_id" {
+  default = ""
+  type    = string
+}
+
+variable "aws_availability_zone" {
+  default = ""
+  type    = string
+}
+
 variable "ingress_cidrs" {
   type = list(string)
 }

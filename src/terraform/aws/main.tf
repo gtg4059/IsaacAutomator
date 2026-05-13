@@ -4,7 +4,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 4.41"
+      version = "~> 5.59"
     }
   }
 }
@@ -35,18 +35,21 @@ module "vpc" {
 }
 
 module "isaac_workstation" {
-  source            = "./isaac-workstation"
-  prefix            = "${var.prefix}.${var.deployment_name}.isaac-workstation"
-  count             = var.isaac_workstation_enabled ? 1 : 0
-  keypair_id        = module.common.aws_key_pair_id
-  instance_type     = var.isaac_workstation_instance_type
-  from_image        = var.from_image
-  region            = var.region
-  ssh_port          = var.ssh_port
-  deployment_name   = var.deployment_name
-  ingress_cidrs     = var.ingress_cidrs
-  ami_id            = var.ami_id
-  prebuilt_ami_name = "${var.prefix}.isaacworkstation.*"
+  source                  = "./isaac-workstation"
+  prefix                  = "${var.prefix}.${var.deployment_name}.isaac-workstation"
+  count                   = var.isaac_workstation_enabled ? 1 : 0
+  keypair_id              = module.common.aws_key_pair_id
+  instance_type           = var.isaac_workstation_instance_type
+  instance_market_mode    = var.aws_instance_market_mode
+  capacity_reservation_id = var.aws_capacity_reservation_id
+  availability_zone       = var.aws_availability_zone
+  from_image              = var.from_image
+  region                  = var.region
+  ssh_port                = var.ssh_port
+  deployment_name         = var.deployment_name
+  ingress_cidrs           = var.ingress_cidrs
+  ami_id                  = var.ami_id
+  prebuilt_ami_name       = "${var.prefix}.isaacworkstation.*"
 
   iam_instance_profile = null
 

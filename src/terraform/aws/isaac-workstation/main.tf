@@ -13,8 +13,12 @@ data "aws_ec2_instance_type_offerings" "zones" {
 
 resource "aws_subnet" "subnet" {
   # get a /24 block from vpc cidr
-  cidr_block              = cidrsubnet(var.vpc.cidr_block, 8, 3)
-  availability_zone       = try(sort(data.aws_ec2_instance_type_offerings.zones.locations)[0], "not-available")
+  cidr_block = cidrsubnet(var.vpc.cidr_block, 8, 3)
+  availability_zone = (
+    var.availability_zone != ""
+    ? var.availability_zone
+    : try(sort(data.aws_ec2_instance_type_offerings.zones.locations)[0], "not-available")
+  )
   vpc_id                  = var.vpc.id
   map_public_ip_on_launch = true
 
@@ -31,6 +35,24 @@ resource "aws_instance" "instance" {
   vpc_security_group_ids = [aws_security_group.sg.id]
   subnet_id              = aws_subnet.subnet.id
   iam_instance_profile   = var.iam_instance_profile
+
+  dynamic "instance_market_options" {
+    for_each = var.instance_market_mode == "capacity-block" ? [1] : []
+
+    content {
+      market_type = "capacity-block"
+    }
+  }
+
+  dynamic "capacity_reservation_specification" {
+    for_each = var.capacity_reservation_id != "" ? [1] : []
+
+    content {
+      capacity_reservation_target {
+        capacity_reservation_id = var.capacity_reservation_id
+      }
+    }
+  }
 
   root_block_device {
     volume_type           = "gp3"

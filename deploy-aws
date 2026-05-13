@@ -17,11 +17,12 @@
 # endregion
 
 import os
+import shlex
 import sys
 
 import click
 
-from src.python.aws import aws_validate_credentials
+from src.python.aws import aws_purchase_capacity_block, aws_validate_credentials
 from src.python.config import c as config
 from src.python.debug import debug_break, debug_start  # noqa
 from src.python.deploy_command import DeployCommand
@@ -82,7 +83,15 @@ class DeployAWSCommand(DeployCommand):
         "g7e.8xlarge",
         "g7e.12xlarge",
         "g7e.24xlarge",
-        "g7e.48xlarge"
+        "g7e.48xlarge",
+        # H100, H20000 - https://aws.amazon.com/ko/ec2/instance-types/p5/
+        "p5.4xlarge",
+        "p5.48xlarge",
+        "p5e.48xlarge",
+        "p5en.48xlarge",
+        # B200, B300 - https://aws.amazon.com/ko/ec2/instance-types/p6/
+        "p6-b200.48xlarge",
+        "p6-b300.48xlarge"
     ]
 
     @staticmethod
@@ -151,6 +160,42 @@ class DeployAWSCommand(DeployCommand):
             ),
         )
 
+        # --instance-market-mode
+        self.params.insert(
+            self.param_index("ingress_cidrs"),
+            click.core.Option(
+                ("--instance-market-mode",),
+                type=click.Choice(["on-demand", "capacity-block"]),
+                default="on-demand",
+                show_default=True,
+                help="EC2 purchasing mode. Use 'capacity-block' to purchase and "
+                + "launch into a Capacity Block instead of using On-Demand capacity.",
+            ),
+        )
+
+        # --capacity-block-offering-id
+        self.params.insert(
+            self.param_index("ingress_cidrs"),
+            click.core.Option(
+                ("--capacity-block-offering-id",),
+                default="",
+                help="Capacity Block offering ID to purchase when "
+                + "--instance-market-mode=capacity-block.",
+            ),
+        )
+
+        # --capacity-block-instance-platform
+        self.params.insert(
+            self.param_index("ingress_cidrs"),
+            click.core.Option(
+                ("--capacity-block-instance-platform",),
+                default="Linux/UNIX",
+                show_default=True,
+                help="Instance platform passed to purchase-capacity-block. "
+                + "This must match the AMI platform used for the instance.",
+            ),
+        )
+
         # defaults
 
         self.params[self.param_index("from_image")].default = config[
@@ -169,6 +214,28 @@ class AWSDeployer(Deployer):
     def _output_deployment_info(self, print_text=True):
         extra_info = ""
 
+        if self.params.get("instance_market_mode") == "capacity-block":
+            extra_info += "\n* Capacity Block details:\n"
+            extra_info += (
+                f"\n  Mode: {self.params.get('instance_market_mode', 'capacity-block')}"
+            )
+            extra_info += (
+                f"\n  Capacity Block ID: {self.params.get('aws_capacity_block_id', 'NA')}"
+            )
+            extra_info += (
+                "\n  Capacity Reservation ID: "
+                + self.params.get("aws_capacity_reservation_id", "NA")
+            )
+            extra_info += (
+                "\n  Availability Zone: "
+                + self.params.get("aws_availability_zone", "NA")
+            )
+            if self.params.get("aws_capacity_block_state"):
+                extra_info += (
+                    "\n  Reservation state: "
+                    + self.params.get("aws_capacity_block_state", "")
+                )
+
         self.output_deployment_info(extra_text=extra_info, print_text=print_text)
 
     def main(self):
@@ -182,12 +249,57 @@ class AWSDeployer(Deployer):
             aws_cli_set("region", self.params["region"], verbose=self.params["debug"])
 
         if self.existing_behavior != "run_ansible":
-            # create tfvars file, deal with existing deployment
-            self.create_tfvars(
-                {
-                    "region": self.params["region"],
-                }
+            tfvars = {
+                "region": self.params["region"],
+                "aws_instance_market_mode": self.params.get(
+                    "instance_market_mode", "on-demand"
+                ),
+            }
+
+            should_purchase_capacity_block = (
+                self.params.get("instance_market_mode") == "capacity-block"
+                and self.existing_behavior not in ["repair", "run_ansible"]
             )
+
+            if should_purchase_capacity_block:
+                purchase = aws_purchase_capacity_block(
+                    capacity_block_offering_id=self.params[
+                        "capacity_block_offering_id"
+                    ],
+                    instance_platform=self.params["capacity_block_instance_platform"],
+                    deployment_name=self.params["deployment_name"],
+                    region=self.params["region"],
+                    verbose=self.params["debug"],
+                )
+
+                self.params["aws_capacity_block_id"] = purchase["capacity_block_id"]
+                self.params["aws_capacity_reservation_id"] = purchase[
+                    "capacity_reservation_id"
+                ]
+                self.params["aws_availability_zone"] = purchase["availability_zone"]
+                self.params["aws_capacity_block_state"] = purchase["state"]
+                self.params["aws_capacity_block_start_date"] = purchase["start_date"]
+                self.params["aws_capacity_block_end_date"] = purchase["end_date"]
+
+                tfvars.update(
+                    {
+                        "aws_capacity_reservation_id": purchase[
+                            "capacity_reservation_id"
+                        ],
+                        "aws_availability_zone": purchase["availability_zone"],
+                    }
+                )
+
+                click.echo(
+                    colorize_info(
+                        "* Capacity Block purchased: "
+                        + f"{purchase['capacity_reservation_id']} "
+                        + f"({purchase['availability_zone']})"
+                    )
+                )
+
+            # create tfvars file, deal with existing deployment
+            self.create_tfvars(tfvars)
 
             # run terraform
             click.echo(colorize_info("* Running Terraform..."))
@@ -235,4 +347,4 @@ if __name__ == "__main__":
         main()
     else:
         # we're outside, start docker container first
-        shell_command(f"./run '{' '.join(sys.argv)}'", verbose=True)
+        shell_command(f"./run {shlex.quote(shlex.join(sys.argv))}", verbose=True)

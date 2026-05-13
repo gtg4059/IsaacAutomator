@@ -19,6 +19,7 @@ Utils for AWS
 """
 
 import json
+import shlex
 from pathlib import Path
 
 import click
@@ -95,6 +96,101 @@ def aws_load_credentials(verbose=False):
         )
 
     return creds
+
+
+def _parse_capacity_block_purchase_response(payload: dict):
+    """
+    Extract the reservation metadata needed to launch instances into
+    a purchased Capacity Block.
+    """
+
+    reservation = payload.get("CapacityReservation") or {}
+    blocks = payload.get("CapacityBlocks") or []
+    block = blocks[0] if len(blocks) > 0 else {}
+    capacity_reservation_ids = block.get("CapacityReservationIds") or []
+
+    capacity_reservation_id = reservation.get("CapacityReservationId") or (
+        capacity_reservation_ids[0] if len(capacity_reservation_ids) > 0 else ""
+    )
+    availability_zone = reservation.get("AvailabilityZone") or block.get(
+        "AvailabilityZone", ""
+    )
+
+    if not capacity_reservation_id or not availability_zone:
+        raise click.ClickException(
+            "AWS returned an incomplete Capacity Block response."
+            " Missing CapacityReservationId or AvailabilityZone."
+        )
+
+    return {
+        "capacity_block_id": reservation.get("CapacityBlockId")
+        or block.get("CapacityBlockId", ""),
+        "capacity_reservation_id": capacity_reservation_id,
+        "availability_zone": availability_zone,
+        "state": reservation.get("State") or block.get("State", ""),
+        "start_date": reservation.get("StartDate") or block.get("StartDate", ""),
+        "end_date": reservation.get("EndDate") or block.get("EndDate", ""),
+    }
+
+
+def aws_purchase_capacity_block(
+    capacity_block_offering_id: str,
+    instance_platform: str = "Linux/UNIX",
+    deployment_name: str = "",
+    region: str = "",
+    verbose: bool = False,
+):
+    """
+    Purchase a Capacity Block and return the metadata needed for launching
+    into it.
+    """
+
+    if not capacity_block_offering_id:
+        raise click.ClickException(
+            "--capacity-block-offering-id is required when "
+            "--instance-market-mode=capacity-block."
+        )
+
+    command = (
+        "aws ec2 purchase-capacity-block "
+        + f"--capacity-block-offering-id {shlex.quote(capacity_block_offering_id)} "
+        + f"--instance-platform {shlex.quote(instance_platform)} "
+        + "--output json --no-cli-pager"
+    )
+
+    if region:
+        command += f" --region {shlex.quote(region)}"
+
+    if deployment_name:
+        tag_specifications = [
+            {
+                "ResourceType": "capacity-block",
+                "Tags": [{"Key": "Deployment", "Value": deployment_name}],
+            }
+        ]
+        command += " --tag-specifications " + shlex.quote(
+            json.dumps(tag_specifications)
+        )
+
+    res = shell_command(
+        command,
+        verbose=verbose,
+        exit_on_error=False,
+        capture_output=True,
+    )
+
+    if res.returncode != 0:
+        stderr = res.stderr.decode().strip() if res.stderr else "(no output)"
+        raise click.ClickException(f"Failed to purchase Capacity Block: {stderr}")
+
+    try:
+        payload = json.loads(res.stdout.decode())
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise click.ClickException(
+            f"Failed to parse Capacity Block purchase response: {e}"
+        ) from e
+
+    return _parse_capacity_block_purchase_response(payload)
 
 
 def _aws_clear_credentials(verbose=False):

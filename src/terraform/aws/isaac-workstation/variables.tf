@@ -10,6 +10,21 @@ variable "instance_type" {
   type = string
 }
 
+variable "instance_market_mode" {
+  default = "on-demand"
+  type    = string
+}
+
+variable "capacity_reservation_id" {
+  default = ""
+  type    = string
+}
+
+variable "availability_zone" {
+  default = ""
+  type    = string
+}
+
 variable "region" {
   type = string
 }
