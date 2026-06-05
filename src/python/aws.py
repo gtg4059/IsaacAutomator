@@ -20,6 +20,7 @@ Utils for AWS
 
 import json
 import shlex
+import time
 from pathlib import Path
 
 import click
@@ -98,82 +99,26 @@ def aws_load_credentials(verbose=False):
     return creds
 
 
-def _parse_capacity_block_purchase_response(payload: dict):
-    """
-    Extract the reservation metadata needed to launch instances into
-    a purchased Capacity Block.
-    """
-
-    reservation = payload.get("CapacityReservation") or {}
-    blocks = payload.get("CapacityBlocks") or []
-    block = blocks[0] if len(blocks) > 0 else {}
-    capacity_reservation_ids = block.get("CapacityReservationIds") or []
-
-    capacity_reservation_id = reservation.get("CapacityReservationId") or (
-        capacity_reservation_ids[0] if len(capacity_reservation_ids) > 0 else ""
-    )
-    availability_zone = reservation.get("AvailabilityZone") or block.get(
-        "AvailabilityZone", ""
-    )
-
-    if not capacity_reservation_id or not availability_zone:
-        raise click.ClickException(
-            "AWS returned an incomplete Capacity Block response."
-            " Missing CapacityReservationId or AvailabilityZone."
-        )
-
-    return {
-        "capacity_block_id": reservation.get("CapacityBlockId")
-        or block.get("CapacityBlockId", ""),
-        "capacity_reservation_id": capacity_reservation_id,
-        "availability_zone": availability_zone,
-        "state": reservation.get("State") or block.get("State", ""),
-        "start_date": reservation.get("StartDate") or block.get("StartDate", ""),
-        "end_date": reservation.get("EndDate") or block.get("EndDate", ""),
-    }
-
-
-def aws_purchase_capacity_block(
-    capacity_block_offering_id: str,
-    instance_platform: str = "Linux/UNIX",
-    deployment_name: str = "",
-    region: str = "",
+def aws_get_capacity_reservation_details(
+    capacity_reservation_id: str,
+    region: str,
     verbose: bool = False,
 ):
     """
-    Purchase a Capacity Block and return the metadata needed for launching
-    into it.
+    Describe an existing Capacity Reservation (including Capacity Block
+    reservations) and return fields needed to launch instances into it.
     """
 
-    if not capacity_block_offering_id:
+    if not capacity_reservation_id or not region:
         raise click.ClickException(
-            "--capacity-block-offering-id is required when "
-            "--instance-market-mode=capacity-block."
-        )
-
-    command = (
-        "aws ec2 purchase-capacity-block "
-        + f"--capacity-block-offering-id {shlex.quote(capacity_block_offering_id)} "
-        + f"--instance-platform {shlex.quote(instance_platform)} "
-        + "--output json --no-cli-pager"
-    )
-
-    if region:
-        command += f" --region {shlex.quote(region)}"
-
-    if deployment_name:
-        tag_specifications = [
-            {
-                "ResourceType": "capacity-block",
-                "Tags": [{"Key": "Deployment", "Value": deployment_name}],
-            }
-        ]
-        command += " --tag-specifications " + shlex.quote(
-            json.dumps(tag_specifications)
+            "capacity_reservation_id and region are required to describe a reservation."
         )
 
     res = shell_command(
-        command,
+        "aws ec2 describe-capacity-reservations "
+        + f"--capacity-reservation-ids {shlex.quote(capacity_reservation_id)} "
+        + f"--region {shlex.quote(region)} "
+        + "--output json --no-cli-pager",
         verbose=verbose,
         exit_on_error=False,
         capture_output=True,
@@ -181,16 +126,127 @@ def aws_purchase_capacity_block(
 
     if res.returncode != 0:
         stderr = res.stderr.decode().strip() if res.stderr else "(no output)"
-        raise click.ClickException(f"Failed to purchase Capacity Block: {stderr}")
+        raise click.ClickException(
+            f"Failed to describe Capacity Reservation {capacity_reservation_id}: {stderr}"
+        )
 
     try:
         payload = json.loads(res.stdout.decode())
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise click.ClickException(
-            f"Failed to parse Capacity Block purchase response: {e}"
+            f"Failed to parse describe-capacity-reservations output: {e}"
         ) from e
 
-    return _parse_capacity_block_purchase_response(payload)
+    rows = payload.get("CapacityReservations") or []
+    if len(rows) == 0:
+        raise click.ClickException(
+            f"No Capacity Reservation found for id {capacity_reservation_id}."
+        )
+
+    r = rows[0]
+    availability_zone = r.get("AvailabilityZone") or ""
+    if not availability_zone:
+        raise click.ClickException(
+            f"Capacity Reservation {capacity_reservation_id} has no AvailabilityZone."
+        )
+
+    return {
+        "capacity_reservation_id": r.get("CapacityReservationId", capacity_reservation_id),
+        "availability_zone": availability_zone,
+        "state": r.get("State") or "",
+        "instance_type": r.get("InstanceType") or "",
+        "capacity_block_id": r.get("CapacityBlockId") or "",
+        "start_date": r.get("StartDate") or "",
+        "end_date": r.get("EndDate") or "",
+        "total_instance_count": r.get("TotalInstanceCount"),
+        "available_instance_count": r.get("AvailableInstanceCount"),
+    }
+
+
+def aws_wait_for_capacity_reservation_active(
+    capacity_reservation_id: str,
+    region: str,
+    verbose: bool = False,
+    timeout_seconds: int = 3600,
+    poll_interval_seconds: int = 15,
+):
+    """
+    Poll until the Capacity Reservation is active and instances can launch into
+    it. New Capacity Block purchases can sit in payment-pending / scheduled /
+    pending before becoming active.
+    """
+
+    if not capacity_reservation_id or not region:
+        return
+
+    deadline = time.monotonic() + timeout_seconds
+    failure_states = frozenset(
+        {
+            "cancelled",
+            "expired",
+            "failed",
+            "unsupported",
+            "payment-failed",
+        }
+    )
+
+    while time.monotonic() < deadline:
+        res = shell_command(
+            "aws ec2 describe-capacity-reservations "
+            + f"--capacity-reservation-ids {shlex.quote(capacity_reservation_id)} "
+            + f"--region {shlex.quote(region)} "
+            + "--query CapacityReservations[0].State "
+            + "--output text --no-cli-pager",
+            verbose=False,
+            exit_on_error=False,
+            capture_output=True,
+        )
+
+        if res.returncode != 0:
+            stderr = res.stderr.decode().strip() if res.stderr else "(no output)"
+            raise click.ClickException(
+                "Failed to describe Capacity Reservation "
+                f"{capacity_reservation_id}: {stderr}"
+            )
+
+        state = (res.stdout.decode() or "").strip()
+        if not state or state == "None":
+            click.echo(
+                colorize_info(
+                    f"* Capacity Reservation {capacity_reservation_id} not visible yet "
+                    "(empty state), retrying..."
+                )
+            )
+            time.sleep(poll_interval_seconds)
+            continue
+
+        if state == "active":
+            if verbose:
+                click.echo(
+                    colorize_info(
+                        f"* Capacity Reservation {capacity_reservation_id} is active."
+                    )
+                )
+            return
+
+        if state in failure_states:
+            raise click.ClickException(
+                f"Capacity Reservation {capacity_reservation_id} "
+                f"entered terminal state '{state}' before becoming active."
+            )
+
+        click.echo(
+            colorize_info(
+                f"* Waiting for Capacity Reservation {capacity_reservation_id} "
+                f"(state: {state})..."
+            )
+        )
+        time.sleep(poll_interval_seconds)
+
+    raise click.ClickException(
+        f"Timed out after {timeout_seconds}s waiting for Capacity Reservation "
+        f"{capacity_reservation_id} to become active."
+    )
 
 
 def _aws_clear_credentials(verbose=False):

@@ -17,12 +17,17 @@
 # endregion
 
 import os
+import re
 import shlex
 import sys
 
 import click
 
-from src.python.aws import aws_purchase_capacity_block, aws_validate_credentials
+from src.python.aws import (
+    aws_get_capacity_reservation_details,
+    aws_validate_credentials,
+    aws_wait_for_capacity_reservation_active,
+)
 from src.python.config import c as config
 from src.python.debug import debug_break, debug_start  # noqa
 from src.python.deploy_command import DeployCommand
@@ -33,6 +38,11 @@ from src.python.utils import (
     colorize_prompt,
     shell_command,
 )
+
+
+def _instance_type_is_aws_p_series_accelerator(instance_type: str) -> bool:
+    """True for AWS accelerator families named p4 / p5 / p6 / … (e.g. p5.48xlarge, p6-b200.48xlarge)."""
+    return bool(re.match(r"^p[0-9]", instance_type or ""))
 
 
 class DeployAWSCommand(DeployCommand):
@@ -91,7 +101,7 @@ class DeployAWSCommand(DeployCommand):
         "p5en.48xlarge",
         # B200, B300 - https://aws.amazon.com/ko/ec2/instance-types/p6/
         "p6-b200.48xlarge",
-        "p6-b300.48xlarge"
+        "p6-b300.48xlarge",
     ]
 
     @staticmethod
@@ -160,7 +170,7 @@ class DeployAWSCommand(DeployCommand):
             ),
         )
 
-        # --instance-market-mode
+        # --instance-market-mode (capacity-block: P-series only; use a reservation you created first)
         self.params.insert(
             self.param_index("ingress_cidrs"),
             click.core.Option(
@@ -168,31 +178,34 @@ class DeployAWSCommand(DeployCommand):
                 type=click.Choice(["on-demand", "capacity-block"]),
                 default="on-demand",
                 show_default=True,
-                help="EC2 purchasing mode. Use 'capacity-block' to purchase and "
-                + "launch into a Capacity Block instead of using On-Demand capacity.",
+                help="EC2 purchasing mode. 'capacity-block' is supported only for AWS "
+                "P-series accelerator types (p5*, p6*). You must create the Capacity "
+                "Block / Capacity Reservation in AWS first, then pass "
+                "--capacity-reservation-id.",
             ),
         )
 
-        # --capacity-block-offering-id
+        # --capacity-reservation-id (cr-* from an existing Capacity Block reservation)
         self.params.insert(
             self.param_index("ingress_cidrs"),
             click.core.Option(
-                ("--capacity-block-offering-id",),
+                ("--capacity-reservation-id",),
                 default="",
-                help="Capacity Block offering ID to purchase when "
-                + "--instance-market-mode=capacity-block.",
+                help="Required with --instance-market-mode=capacity-block on P-series: "
+                "EC2 Capacity Reservation id (e.g. cr-0123456789abcdef0) after you "
+                "purchase the block in AWS.",
             ),
         )
 
-        # --capacity-block-instance-platform
+        # --capacity-reservation-availability-zone (optional override; normally read from the reservation)
         self.params.insert(
             self.param_index("ingress_cidrs"),
             click.core.Option(
-                ("--capacity-block-instance-platform",),
-                default="Linux/UNIX",
-                show_default=True,
-                help="Instance platform passed to purchase-capacity-block. "
-                + "This must match the AMI platform used for the instance.",
+                ("--capacity-reservation-availability-zone",),
+                default="",
+                help="Optional. If set, must match the reservation's Availability Zone "
+                "(subnet is placed in this AZ). If omitted, the AZ is read from the "
+                "reservation via describe-capacity-reservations.",
             ),
         )
 
@@ -205,7 +218,7 @@ class DeployAWSCommand(DeployCommand):
 
 class AWSDeployer(Deployer):
     """
-    Deploys stuff to Azure
+    Deploys to AWS.
     """
 
     def __init__(self, params, config):
@@ -215,13 +228,14 @@ class AWSDeployer(Deployer):
         extra_info = ""
 
         if self.params.get("instance_market_mode") == "capacity-block":
-            extra_info += "\n* Capacity Block details:\n"
+            extra_info += "\n* P-series capacity reservation:\n"
             extra_info += (
                 f"\n  Mode: {self.params.get('instance_market_mode', 'capacity-block')}"
             )
-            extra_info += (
-                f"\n  Capacity Block ID: {self.params.get('aws_capacity_block_id', 'NA')}"
-            )
+            if self.params.get("aws_capacity_block_id"):
+                extra_info += (
+                    f"\n  Capacity Block ID: {self.params.get('aws_capacity_block_id')}"
+                )
             extra_info += (
                 "\n  Capacity Reservation ID: "
                 + self.params.get("aws_capacity_reservation_id", "NA")
@@ -237,6 +251,79 @@ class AWSDeployer(Deployer):
                 )
 
         self.output_deployment_info(extra_text=extra_info, print_text=print_text)
+
+    def _prepare_capacity_block_tfvars(self, tfvars: dict):
+        """
+        For P-series + capacity-block: validate inputs, describe the reservation,
+        and extend tfvars with reservation id and AZ. Does not purchase capacity.
+        """
+        mode = self.params.get("instance_market_mode", "on-demand")
+        itype = self.params["isaac_workstation_instance_type"]
+        cr_id = (self.params.get("capacity_reservation_id") or "").strip()
+        cr_az = (self.params.get("capacity_reservation_availability_zone") or "").strip()
+        region = self.params["region"]
+        verbose = self.params["debug"]
+
+        if mode != "capacity-block":
+            if cr_id:
+                raise click.ClickException(
+                    "--capacity-reservation-id is only valid with "
+                    "--instance-market-mode=capacity-block."
+                )
+            return
+
+        if not _instance_type_is_aws_p_series_accelerator(itype):
+            raise click.ClickException(
+                colorize_error(
+                    "--instance-market-mode=capacity-block is only supported for "
+                    "AWS P-series accelerator instance types (names starting with "
+                    "p + digit, e.g. p5.48xlarge, p6-b200.48xlarge). "
+                    f"Current --instance-type is {itype}."
+                )
+            )
+
+        if not cr_id:
+            raise click.ClickException(
+                "For P-series capacity-block deployments, reserve capacity in AWS "
+                "first (Console or aws ec2 purchase-capacity-block), then run "
+                "deploy-aws with --capacity-reservation-id cr-.... "
+                "This tool does not purchase Capacity Blocks."
+            )
+
+        details = aws_get_capacity_reservation_details(cr_id, region, verbose=verbose)
+        api_az = details["availability_zone"]
+        if cr_az:
+            if api_az != cr_az:
+                raise click.ClickException(
+                    f"--capacity-reservation-availability-zone is {cr_az} but the "
+                    f"reservation is in {api_az}."
+                )
+        else:
+            cr_az = api_az
+
+        api_itype = details.get("instance_type") or ""
+        if api_itype and api_itype != itype:
+            raise click.ClickException(
+                f"Capacity reservation is for instance type {api_itype} but "
+                f"--instance-type is {itype}. They must match."
+            )
+
+        self.params["aws_capacity_reservation_id"] = cr_id
+        self.params["aws_availability_zone"] = cr_az
+        self.params["aws_capacity_block_state"] = details.get("state", "")
+        self.params["aws_capacity_block_id"] = details.get("capacity_block_id", "")
+        self.params["aws_capacity_block_start_date"] = details.get("start_date", "")
+        self.params["aws_capacity_block_end_date"] = details.get("end_date", "")
+
+        tfvars["aws_capacity_reservation_id"] = cr_id
+        tfvars["aws_availability_zone"] = cr_az
+
+        click.echo(
+            colorize_info(
+                f"* Using Capacity Reservation {cr_id} in {cr_az} "
+                f"(state: {details.get('state', 'unknown')})"
+            )
+        )
 
     def main(self):
         # ask what to do if deployment already exists
@@ -256,50 +343,20 @@ class AWSDeployer(Deployer):
                 ),
             }
 
-            should_purchase_capacity_block = (
-                self.params.get("instance_market_mode") == "capacity-block"
-                and self.existing_behavior not in ["repair", "run_ansible"]
-            )
-
-            if should_purchase_capacity_block:
-                purchase = aws_purchase_capacity_block(
-                    capacity_block_offering_id=self.params[
-                        "capacity_block_offering_id"
-                    ],
-                    instance_platform=self.params["capacity_block_instance_platform"],
-                    deployment_name=self.params["deployment_name"],
-                    region=self.params["region"],
-                    verbose=self.params["debug"],
-                )
-
-                self.params["aws_capacity_block_id"] = purchase["capacity_block_id"]
-                self.params["aws_capacity_reservation_id"] = purchase[
-                    "capacity_reservation_id"
-                ]
-                self.params["aws_availability_zone"] = purchase["availability_zone"]
-                self.params["aws_capacity_block_state"] = purchase["state"]
-                self.params["aws_capacity_block_start_date"] = purchase["start_date"]
-                self.params["aws_capacity_block_end_date"] = purchase["end_date"]
-
-                tfvars.update(
-                    {
-                        "aws_capacity_reservation_id": purchase[
-                            "capacity_reservation_id"
-                        ],
-                        "aws_availability_zone": purchase["availability_zone"],
-                    }
-                )
-
-                click.echo(
-                    colorize_info(
-                        "* Capacity Block purchased: "
-                        + f"{purchase['capacity_reservation_id']} "
-                        + f"({purchase['availability_zone']})"
-                    )
-                )
+            self._prepare_capacity_block_tfvars(tfvars)
 
             # create tfvars file, deal with existing deployment
             self.create_tfvars(tfvars)
+
+            if (
+                tfvars.get("aws_instance_market_mode") == "capacity-block"
+                and tfvars.get("aws_capacity_reservation_id")
+            ):
+                aws_wait_for_capacity_reservation_active(
+                    capacity_reservation_id=tfvars["aws_capacity_reservation_id"],
+                    region=self.params["region"],
+                    verbose=self.params["debug"],
+                )
 
             # run terraform
             click.echo(colorize_info("* Running Terraform..."))
